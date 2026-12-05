@@ -1,6 +1,7 @@
 package io.github.jqssun.airplay
 
 import android.Manifest
+import android.app.Instrumentation
 import android.app.PictureInPictureParams
 import android.content.ComponentName
 import android.content.Intent
@@ -10,7 +11,10 @@ import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
 import android.util.Rational
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -64,6 +68,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        _turnScreenOn(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
 
         val missing = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !_granted(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -186,6 +191,57 @@ class MainActivity : ComponentActivity() {
     private fun _shouldAutoPip(): Boolean =
         viewModel.serverState.value == AirPlayService.ServerState.RUNNING &&
             viewModel.connectionCount.value > 0
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        _turnScreenOn(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
+    }
+
+    // Only service launches wake the screen. HDMI-CEC wake depends on the TV box.
+    private fun _turnScreenOn(on: Boolean) {
+        if (on) _dismissScreensaver()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(on)
+            setTurnScreenOn(on)
+        } else {
+            @Suppress("DEPRECATION")
+            if (on) window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
+
+            // Older TVs may ignore the window flag when reusing an already drawn activity.
+            // Wake briefly; the normal keep-screen-on preference controls playback afterward.
+            val power = getSystemService(PowerManager::class.java)
+            if (on && !power.isInteractive) {
+                @Suppress("DEPRECATION")
+                power.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                    "$packageName:airplay-wake"
+                ).acquire(3_000L)
+            }
+        }
+    }
+
+    /**
+     * Android TV hides everything behind its screensaver (a non-interactive Dream) once the
+     * idle timeout fires. A non-interactive Dream ends on the first input event, but an AirPlay
+     * connection is not input on the TV, so nothing ends it and the mirrored picture stays hidden
+     * until someone presses a button. `DreamManager.endDream()` and `PowerManager.wakeUp()` are
+     * @hide, so a normal app has to inject the key event instead. KEYCODE_WAKEUP is used because
+     * it wakes an asleep panel and ends the Dream without the side effects of HOME.
+     *
+     * `sendKeyDownUpSync` waits for the event to be delivered, so it must not run on the main
+     * thread — it is the thread that would have to deliver it.
+     */
+    private fun _dismissScreensaver() {
+        Thread {
+            try {
+                Instrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_WAKEUP)
+            } catch (e: Exception) {
+                Log.w("MainActivity", "could not inject KEYCODE_WAKEUP", e)
+            }
+        }.start()
+    }
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
