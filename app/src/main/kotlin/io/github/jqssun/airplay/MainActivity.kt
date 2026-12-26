@@ -29,6 +29,7 @@ import io.github.jqssun.airplay.ui.theme.AirPlayTheme
 import io.github.jqssun.airplay.viewmodel.LocalNetworkAccess
 import io.github.jqssun.airplay.viewmodel.MainViewModel
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
@@ -40,9 +41,10 @@ class MainActivity : ComponentActivity() {
     private var service: AirPlayService? = null
     val isInPip = mutableStateOf(false)
     private var _sawConnection = false
+    private var _pipJob: Job? = null
     private val logCallback: (String) -> Unit = { viewModel.addLog(it) }
     private val pinCallback: (String?) -> Unit = { viewModel.showPin(it) }
-    private val beforeLaunch: () -> Unit = { _leavePip() }
+    var inForeground = false; private set
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -50,8 +52,15 @@ class MainActivity : ComponentActivity() {
             service = svc
             svc.logCallback = logCallback
             svc.pinCallback = pinCallback
-            svc.beforeLaunch = beforeLaunch
+            svc.ui = this@MainActivity
+            if (inForeground) svc.uiShown = true
             viewModel.bindService(svc)
+            // straight from the service, not the 200 ms poll: home pressed right after the session
+            // ended must not enter picture-in-picture any more
+            _pipJob?.cancel()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                _pipJob = lifecycleScope.launch { svc.connectionCount.collect { setPictureInPictureParams(_pipParams()) } }
+            }
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) _refreshForeground()
             _autoStart()
         }
@@ -108,7 +117,7 @@ class MainActivity : ComponentActivity() {
                     else if (_sawConnection) {
                         _sawConnection = false
                         _wakeForSession(false)
-                        _leavePip()
+                        leavePip()
                     }
                 }
             }
@@ -180,6 +189,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        inForeground = true
+        service?.uiShown = true
+    }
+
+    override fun onPause() {
+        inForeground = false
+        super.onPause()
+    }
+
     override fun onStart() {
         super.onStart()
         _syncLocalNetwork()
@@ -193,7 +213,7 @@ class MainActivity : ComponentActivity() {
 
     // A pinned window keeps swallowing later launches: the task stays pinned and stopped, so a new
     // session neither opens full screen nor ends the screensaver. Sending it to the back unpins it.
-    private fun _leavePip() {
+    fun leavePip() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) moveTaskToBack(true)
     }
 
@@ -210,7 +230,7 @@ class MainActivity : ComponentActivity() {
 
     private fun _shouldAutoPip(): Boolean =
         viewModel.serverState.value == AirPlayService.ServerState.RUNNING &&
-            viewModel.connectionCount.value > 0
+            (service?.connectionCount?.value ?: 0) > 0
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -255,7 +275,7 @@ class MainActivity : ComponentActivity() {
         super.onPictureInPictureModeChanged(inPip, newConfig)
         isInPip.value = inPip
         // home pressed just as the session ended: the auto-enter params were still those of the session
-        if (inPip && service?.connectionCount?.value == 0) _leavePip()
+        if (inPip && service?.connectionCount?.value == 0) leavePip()
     }
 
     override fun onStop() {
@@ -272,7 +292,7 @@ class MainActivity : ComponentActivity() {
         service?.let {
             if (it.logCallback === logCallback) it.logCallback = null
             if (it.pinCallback === pinCallback) it.pinCallback = null
-            if (it.beforeLaunch === beforeLaunch) it.beforeLaunch = null
+            if (it.ui === this) it.ui = null
         }
         unbindService(connection)
         super.onDestroy()

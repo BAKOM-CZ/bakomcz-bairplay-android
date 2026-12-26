@@ -282,8 +282,14 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     }
 
     // service binding
+    private var _videoSurface: Surface? = null
+    private var _playbackSurface: Surface? = null
+
     fun bindService(svc: AirPlayService) {
         service = svc
+        // the ui may have created its surface before the service was bound
+        _videoSurface?.let(svc::setVideoSurface)
+        _playbackSurface?.let(svc::setVideoPlaybackSurface)
         updateFromService()
     }
 
@@ -300,18 +306,22 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     }
 
     fun onSurfaceAvailable(surface: Surface) {
+        _videoSurface = surface
         service?.setVideoSurface(surface)
     }
 
     fun onSurfaceDestroyed(surface: Surface) {
+        if (_videoSurface === surface) _videoSurface = null
         service?.clearVideoSurface(surface)
     }
 
     fun onVideoPlaybackSurfaceAvailable(surface: Surface) {
+        _playbackSurface = surface
         service?.setVideoPlaybackSurface(surface)
     }
 
     fun onVideoPlaybackSurfaceDestroyed(surface: Surface) {
+        if (_playbackSurface === surface) _playbackSurface = null
         service?.clearVideoPlaybackSurface(surface)
     }
 

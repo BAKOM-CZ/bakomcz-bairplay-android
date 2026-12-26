@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -198,8 +199,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
             value?.invoke(_lastPin)
         }
 
-    // runs on the main thread right before the ui is launched for a session
-    var beforeLaunch: (() -> Unit)? = null
+    // the bound activity, main thread only; it clears itself in onDestroy
+    var ui: MainActivity? = null
+    var uiShown = false
+    private val _main = Handler(Looper.getMainLooper())
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
@@ -640,6 +643,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     override fun onDestroy() {
         stopServer()
+        _main.removeCallbacks(_launchCheck)
         dacpPlayer.release()
         mediaReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
@@ -1174,17 +1178,36 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     private fun launchMainActivity() {
-        Handler(Looper.getMainLooper()).post {
-            val launchIntent = Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                .putExtra(EXTRA_AUTO_LAUNCH, true)
-            try {
-                beforeLaunch?.invoke()
-                startActivity(launchIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to launch activity", e)
-            }
+        _main.post {
+            uiShown = ui?.inForeground == true
+            _startUi()
+            _main.removeCallbacks(_launchCheck)
+            _main.postDelayed(_launchCheck, LAUNCH_CHECK_MS)
         }
+    }
+
+    private fun _startUi() {
+        val launchIntent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            .putExtra(EXTRA_AUTO_LAUNCH, true)
+        try {
+            ui?.leavePip()
+            startActivity(launchIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch activity", e)
+        }
+    }
+
+    // Android can accept the launch and still not show an existing activity, e.g. when it was leaving
+    // picture-in-picture while the screen turned off. A new activity always shows, so replace it, once.
+    private val _launchCheck = Runnable {
+        val old = ui
+        val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)
+        if (uiShown || old == null || !allowed || _connectionCount.value == 0) return@Runnable
+        Log.w(TAG, "Activity did not show up, starting a new one")
+        old.finishAndRemoveTask()
+        ui = null
+        _startUi()
     }
 
     private fun _mediaAction(action: String): PendingIntent {
@@ -1210,6 +1233,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     companion object {
+        private const val LAUNCH_CHECK_MS = 1500L
         const val EXTRA_AUTO_LAUNCH = "io.github.jqssun.airplay.AUTO_LAUNCH"
         private const val TAG = "AirPlayService"
         private const val CLIENT_VOL_EPS = 0.033f
