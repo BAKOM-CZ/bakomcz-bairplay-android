@@ -66,7 +66,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        _turnScreenOn(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
+        _wakeForSession(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
 
         val missing = buildList {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !_granted(Manifest.permission.POST_NOTIFICATIONS)) {
@@ -105,7 +105,7 @@ class MainActivity : ComponentActivity() {
                     if (conns > 0) _sawConnection = true
                     else if (_sawConnection) {
                         _sawConnection = false
-                        _turnScreenOn(false)
+                        _wakeForSession(false)
                     }
                 }
             }
@@ -206,17 +206,18 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        _turnScreenOn(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
+        _wakeForSession(intent.getBooleanExtra(AirPlayService.EXTRA_AUTO_LAUNCH, false))
     }
 
     // Only service launches wake the screen. HDMI-CEC wake depends on the TV box.
-    // This is also what ends the Android TV screensaver: a resuming activity with the turn-screen-on
-    // flag makes the system call PowerManager.wakeUp() (ActivityRecord "turnScreenOnFlag"), and waking
-    // up stops the dream. An app can not inject KEYCODE_WAKEUP itself, that needs INJECT_EVENTS.
-    private fun _turnScreenOn(on: Boolean) {
+    // This is also what ends the Android TV screensaver: starting an activity that has the turn-screen-on
+    // flag makes the system call PowerManager.wakeUp() ("turnScreenOnFlag"), and waking up stops the dream.
+    // The system checks the flag before it delivers onNewIntent, so setting it here is too late for an
+    // activity that already exists. That is why the flag is permanent, android:turnScreenOn in the manifest,
+    // and must not be cleared between sessions. Only showing over the lock screen is per session.
+    private fun _wakeForSession(on: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(on)
-            setTurnScreenOn(on)
         } else {
             @Suppress("DEPRECATION")
             if (on) window.addFlags(WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON)
