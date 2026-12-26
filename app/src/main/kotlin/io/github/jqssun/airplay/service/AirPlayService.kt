@@ -198,6 +198,9 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
             value?.invoke(_lastPin)
         }
 
+    // runs on the main thread right before the ui is launched for a session
+    var beforeLaunch: (() -> Unit)? = null
+
     private fun log(msg: String) {
         Log.i(TAG, msg)
         logCallback?.invoke(msg)
@@ -1176,6 +1179,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
                 .putExtra(EXTRA_AUTO_LAUNCH, true)
             try {
+                beforeLaunch?.invoke()
                 startActivity(launchIntent)
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to launch activity", e)

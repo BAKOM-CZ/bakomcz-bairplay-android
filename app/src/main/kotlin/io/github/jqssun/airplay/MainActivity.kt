@@ -42,6 +42,7 @@ class MainActivity : ComponentActivity() {
     private var _sawConnection = false
     private val logCallback: (String) -> Unit = { viewModel.addLog(it) }
     private val pinCallback: (String?) -> Unit = { viewModel.showPin(it) }
+    private val beforeLaunch: () -> Unit = { _leavePip() }
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -49,6 +50,7 @@ class MainActivity : ComponentActivity() {
             service = svc
             svc.logCallback = logCallback
             svc.pinCallback = pinCallback
+            svc.beforeLaunch = beforeLaunch
             viewModel.bindService(svc)
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) _refreshForeground()
             _autoStart()
@@ -106,6 +108,7 @@ class MainActivity : ComponentActivity() {
                     else if (_sawConnection) {
                         _sawConnection = false
                         _wakeForSession(false)
+                        _leavePip()
                     }
                 }
             }
@@ -188,6 +191,12 @@ class MainActivity : ComponentActivity() {
         enterPictureInPictureMode(_pipParams())
     }
 
+    // A pinned window keeps swallowing later launches: the task stays pinned and stopped, so a new
+    // session neither opens full screen nor ends the screensaver. Sending it to the back unpins it.
+    private fun _leavePip() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode) moveTaskToBack(true)
+    }
+
     private fun _pipParams(): PictureInPictureParams {
         val aspect = if (viewModel.videoPlaybackActive.value) viewModel.videoPlaybackAspect.value
             else viewModel.videoAspect.value
@@ -245,6 +254,8 @@ class MainActivity : ComponentActivity() {
     override fun onPictureInPictureModeChanged(inPip: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(inPip, newConfig)
         isInPip.value = inPip
+        // home pressed just as the session ended: the auto-enter params were still those of the session
+        if (inPip && service?.connectionCount?.value == 0) _leavePip()
     }
 
     override fun onStop() {
@@ -261,6 +272,7 @@ class MainActivity : ComponentActivity() {
         service?.let {
             if (it.logCallback === logCallback) it.logCallback = null
             if (it.pinCallback === pinCallback) it.pinCallback = null
+            if (it.beforeLaunch === beforeLaunch) it.beforeLaunch = null
         }
         unbindService(connection)
         super.onDestroy()
