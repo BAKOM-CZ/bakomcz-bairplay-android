@@ -44,7 +44,8 @@ class MainActivity : ComponentActivity() {
     private var _pipJob: Job? = null
     private val logCallback: (String) -> Unit = { viewModel.addLog(it) }
     private val pinCallback: (String?) -> Unit = { viewModel.showPin(it) }
-    var inForeground = false; private set
+    // started, not resumed: a permission dialog on top only pauses the activity
+    var isShown = false; private set
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -53,7 +54,7 @@ class MainActivity : ComponentActivity() {
             svc.logCallback = logCallback
             svc.pinCallback = pinCallback
             svc.ui = this@MainActivity
-            if (inForeground) svc.uiShown = true
+            if (isShown) svc.uiShown = true
             viewModel.bindService(svc)
             // straight from the service, not the 200 ms poll: home pressed right after the session
             // ended must not enter picture-in-picture any more
@@ -189,19 +190,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        inForeground = true
-        service?.uiShown = true
-    }
-
-    override fun onPause() {
-        inForeground = false
-        super.onPause()
-    }
-
     override fun onStart() {
         super.onStart()
+        isShown = true
+        service?.uiShown = true
         _syncLocalNetwork()
         _refreshForeground()
     }
@@ -280,6 +272,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        isShown = false
         // never stop mid-session
         if (!viewModel.pref(Prefs.RUN_IN_BACKGROUND).value && !isChangingConfigurations &&
             viewModel.serverState.value == AirPlayService.ServerState.RUNNING &&

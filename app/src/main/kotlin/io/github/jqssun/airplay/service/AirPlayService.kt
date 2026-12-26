@@ -643,7 +643,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     override fun onDestroy() {
         stopServer()
-        _main.removeCallbacks(_launchCheck)
+        _main.removeCallbacksAndMessages(null)
         dacpPlayer.release()
         mediaReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
@@ -824,9 +824,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     // bring the ui up once per sender session; a new mirroring always counts as a new request
     private fun _launchForSession(always: Boolean = false) {
-        if (_launchedForSession && !always) return
+        val again = _launchedForSession
+        if (again && !always) return
         _launchedForSession = true
-        if (shouldLaunchOnConnect()) launchMainActivity()
+        if (shouldLaunchOnConnect()) launchMainActivity(keepPip = again)
     }
 
     override fun onConnectionDestroy() {
@@ -1177,9 +1178,11 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         return builder.build()
     }
 
-    private fun launchMainActivity() {
+    private fun launchMainActivity(keepPip: Boolean) {
         _main.post {
-            uiShown = ui?.inForeground == true
+            // the user moved this session to picture-in-picture: a restarted mirroring stays there
+            if (keepPip && ui?.let { it.isShown && it.isInPip.value } == true) return@post
+            uiShown = ui?.isShown == true
             _startUi()
             _main.removeCallbacks(_launchCheck)
             _main.postDelayed(_launchCheck, LAUNCH_CHECK_MS)
