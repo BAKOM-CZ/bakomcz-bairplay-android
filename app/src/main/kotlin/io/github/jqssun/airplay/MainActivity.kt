@@ -1,7 +1,6 @@
 package io.github.jqssun.airplay
 
 import android.Manifest
-import android.app.Instrumentation
 import android.app.PictureInPictureParams
 import android.content.ComponentName
 import android.content.Intent
@@ -12,9 +11,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
-import android.util.Log
 import android.util.Rational
-import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -42,6 +39,7 @@ class MainActivity : ComponentActivity() {
     private val viewModel: MainViewModel by viewModels()
     private var service: AirPlayService? = null
     val isInPip = mutableStateOf(false)
+    private var _sawConnection = false
     private val logCallback: (String) -> Unit = { viewModel.addLog(it) }
     private val pinCallback: (String?) -> Unit = { viewModel.showPin(it) }
 
@@ -96,6 +94,19 @@ class MainActivity : ComponentActivity() {
                 }.collect { on ->
                     if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+
+        // an auto-launched session may cover the lock screen, but only while a sender is connected
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.connectionCount.collect { conns ->
+                    if (conns > 0) _sawConnection = true
+                    else if (_sawConnection) {
+                        _sawConnection = false
+                        _turnScreenOn(false)
+                    }
                 }
             }
         }
@@ -199,8 +210,10 @@ class MainActivity : ComponentActivity() {
     }
 
     // Only service launches wake the screen. HDMI-CEC wake depends on the TV box.
+    // This is also what ends the Android TV screensaver: a resuming activity with the turn-screen-on
+    // flag makes the system call PowerManager.wakeUp() (ActivityRecord "turnScreenOnFlag"), and waking
+    // up stops the dream. An app can not inject KEYCODE_WAKEUP itself, that needs INJECT_EVENTS.
     private fun _turnScreenOn(on: Boolean) {
-        if (on) _dismissScreensaver()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(on)
             setTurnScreenOn(on)
@@ -220,27 +233,6 @@ class MainActivity : ComponentActivity() {
                 ).acquire(3_000L)
             }
         }
-    }
-
-    /**
-     * Android TV hides everything behind its screensaver (a non-interactive Dream) once the
-     * idle timeout fires. A non-interactive Dream ends on the first input event, but an AirPlay
-     * connection is not input on the TV, so nothing ends it and the mirrored picture stays hidden
-     * until someone presses a button. `DreamManager.endDream()` and `PowerManager.wakeUp()` are
-     * @hide, so a normal app has to inject the key event instead. KEYCODE_WAKEUP is used because
-     * it wakes an asleep panel and ends the Dream without the side effects of HOME.
-     *
-     * `sendKeyDownUpSync` waits for the event to be delivered, so it must not run on the main
-     * thread — it is the thread that would have to deliver it.
-     */
-    private fun _dismissScreensaver() {
-        Thread {
-            try {
-                Instrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_WAKEUP)
-            } catch (e: Exception) {
-                Log.w("MainActivity", "could not inject KEYCODE_WAKEUP", e)
-            }
-        }.start()
     }
 
     override fun onUserLeaveHint() {

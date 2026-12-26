@@ -45,6 +45,10 @@ class VideoPipeline {
     fun start() = synchronized(lock) {
         if (running) return@synchronized
         running = true
+        // fresh gl context: old frame is gone, and a surface that outlived it must be bound again
+        hasFrame = false
+        frameAvailable = false
+        displayDirty = pendingDisplay != null
         thread = Thread({ _loop() }, "VideoPipeline").also { it.start() }
         while (inputSurface == null && running) lock.wait()
     }

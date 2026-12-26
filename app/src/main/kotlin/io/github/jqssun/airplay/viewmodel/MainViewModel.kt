@@ -30,6 +30,7 @@ import kotlin.math.abs
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import javax.inject.Inject
 
 enum class LocalNetworkAccess { GRANTED, ASK, SETTINGS }
@@ -196,7 +197,10 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
     private val _logLock = Any()
-    private val _logList = mutableListOf<String>()
+    private val _logList = ArrayDeque<String>()
+    // single writer keeps file operations ordered and off the caller (often a native network thread)
+    private val _logWriter = Executors.newSingleThreadExecutor()
+    private var _logFileLines = 0 // writer thread only
     private val _dateFmt = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue() = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     }
@@ -209,10 +213,10 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
         val line = "${_dateFmt.get()!!.format(Date())} $msg"
         val snapshot: List<String>
         synchronized(_logLock) {
-            _logList.add(line)
-            while (_logList.size > 9999) _logList.removeAt(0)
-            persistLogsLocked()
+            _logList.addLast(line)
+            while (_logList.size > MAX_LOG_LINES) _logList.removeFirst()
             snapshot = _logList.toList()
+            _logWriter.execute { _appendLog(line) }
         }
         _logs.value = snapshot
     }
@@ -220,7 +224,10 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     fun clearLogs() {
         synchronized(_logLock) {
             _logList.clear()
-            runCatching { logFile.delete() }
+            _logWriter.execute {
+                logFile.delete()
+                _logFileLines = 0
+            }
         }
         _logs.value = emptyList()
     }
@@ -228,7 +235,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     fun exportLogs() {
         val ctx = getApplication<Application>()
         val file = File(ctx.cacheDir, "airplay_logs.txt")
-        file.writeText(_logList.joinToString("\n"))
+        file.writeText(synchronized(_logLock) { _logList.joinToString("\n") })
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
@@ -243,19 +250,34 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
         val snapshot: List<String>
         synchronized(_logLock) {
             val restored = runCatching {
-                if (logFile.exists()) logFile.readLines().takeLast(9999) else emptyList()
+                if (logFile.exists()) logFile.readLines().filter { it.isNotEmpty() } else emptyList()
             }.getOrDefault(emptyList())
+            val lines = restored.takeLast(MAX_LOG_LINES)
+            // rewriting on load trims the file and guarantees a trailing newline to append after
+            _logWriter.execute { _rewriteLog(lines) }
             _logList.clear()
-            _logList.addAll(restored)
+            _logList.addAll(lines)
             snapshot = _logList.toList()
         }
         _logs.value = snapshot
     }
 
-    private fun persistLogsLocked() {
-        runCatching {
-            logFile.writeText(_logList.joinToString("\n"))
+    private fun _appendLog(line: String) {
+        runCatching { logFile.appendText(line + "\n") }
+        if (++_logFileLines >= 2 * MAX_LOG_LINES) {
+            _rewriteLog(synchronized(_logLock) { _logList.toList() })
         }
+    }
+
+    private fun _rewriteLog(lines: List<String>) {
+        runCatching { logFile.writeText(lines.joinToString("") { it + "\n" }) }
+        _logFileLines = lines.size
+    }
+
+    override fun onCleared() {
+        // queued lines are still written
+        _logWriter.shutdown()
+        super.onCleared()
     }
 
     // service binding
@@ -431,6 +453,7 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
     }
 
     private companion object {
+        const val MAX_LOG_LINES = 9999
         // post-commit: show the target until within epsilon, give up after the timeout
         const val SCRUB_SETTLE_POLL_MS = 100L
         const val SCRUB_SETTLE_EPSILON_MS = 2_000L
