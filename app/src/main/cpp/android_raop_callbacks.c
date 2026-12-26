@@ -22,6 +22,13 @@ static pthread_key_t s_detach_key;
 static pthread_once_t s_detach_once = PTHREAD_ONCE_INIT;
 
 static void _detach_thread(void *jvm) {
+    JNIEnv *env = NULL;
+    /* detaching with a pending exception counts as uncaught and would end the app */
+    if ((*(JavaVM *)jvm)->GetEnv((JavaVM *)jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK &&
+        (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
     (*(JavaVM *)jvm)->DetachCurrentThread((JavaVM *)jvm);
 }
 

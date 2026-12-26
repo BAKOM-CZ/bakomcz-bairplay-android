@@ -225,8 +225,9 @@ class MainActivity : ComponentActivity() {
 
             // Older TVs may ignore the window flag when reusing an already drawn activity.
             // Wake briefly; the normal keep-screen-on preference controls playback afterward.
-            val power = getSystemService(PowerManager::class.java)
-            if (on && !power.isInteractive) {
+            // A running screensaver still counts as interactive, so do not test isInteractive here.
+            if (on) {
+                val power = getSystemService(PowerManager::class.java)
                 @Suppress("DEPRECATION")
                 power.newWakeLock(
                     PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,

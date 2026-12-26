@@ -216,7 +216,8 @@ class MainViewModel @Inject constructor(app: Application) : AndroidViewModel(app
             _logList.addLast(line)
             while (_logList.size > MAX_LOG_LINES) _logList.removeFirst()
             snapshot = _logList.toList()
-            _logWriter.execute { _appendLog(line) }
+            // a native thread may still log after onCleared() has shut the writer down
+            runCatching { _logWriter.execute { _appendLog(line) } }
         }
         _logs.value = snapshot
     }
