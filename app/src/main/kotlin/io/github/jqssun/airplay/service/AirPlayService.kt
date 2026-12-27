@@ -20,6 +20,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -189,12 +190,19 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     var logCallback: ((String) -> Unit)? = null
 
+    @Volatile private var _launchedForSession = false
+
     @Volatile private var _lastPin: String? = null
     var pinCallback: ((String?) -> Unit)? = null
         set(value) {
             field = value
             value?.invoke(_lastPin)
         }
+
+    // the bound activity, main thread only; it clears itself in onDestroy
+    var ui: MainActivity? = null
+    var uiShown = false
+    private val _main = Handler(Looper.getMainLooper())
 
     private fun log(msg: String) {
         Log.i(TAG, msg)
@@ -348,12 +356,21 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_START_SERVER) {
-            promoteToForeground()
+        // null intent: the system recreated the sticky service after killing our process
+        if (intent == null || intent.action == ACTION_START_SERVER) {
+            try {
+                promoteToForeground()
+            } catch (e: IllegalStateException) {
+                // android 12+ may refuse a foreground start from background
+                Log.w(TAG, "Foreground start refused", e)
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
             _startServer(ensureServiceStarted = false)
             if (_serverState.value != ServerState.RUNNING) stopSelf(startId)
         }
-        return START_NOT_STICKY
+        val keep = _serverState.value == ServerState.RUNNING && prefs[Prefs.RUN_IN_BACKGROUND]
+        return if (keep) START_STICKY else START_NOT_STICKY
     }
 
     fun startServer() {
@@ -554,6 +571,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         _videoPlaybackInfo.value = VideoPlaybackInfo()
         _lastVideoPollAt = 0
         _videoPollSuppressed = false
+        _launchedForSession = false
         _coverArtBytes = null
         _trackInfo.value = TrackInfo()
         _positionMs.value = 0
@@ -625,6 +643,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
 
     override fun onDestroy() {
         stopServer()
+        _main.removeCallbacksAndMessages(null)
         dacpPlayer.release()
         mediaReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
@@ -660,6 +679,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         _videoPlaybackSize.value = null
         _videoTitle.value = ""
         _videoPlaybackActive.value = true
+        _launchForSession()
         airPlayVideoPlayer.play(location, startPositionSeconds)
         // claim media-button routing for keys that arrive as media-session events
         mediaSession?.isActive = true
@@ -680,7 +700,10 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         clearPin()
         audioRenderer.start()
         audioRenderer.setFormat(ct, spf)
-        if (!usingScreen) _setPlaying(true)
+        if (!usingScreen) {
+            _launchForSession()
+            _setPlaying(true)
+        }
         if (!usingScreen && !_audioOnly.value) {
             // pure music streaming (not screen mirroring audio)
             _setAudioOnly(true)
@@ -794,15 +817,23 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onConnectionInit() {
-        val firstConnection = _connectionCount.value == 0
+        // fires for every TCP connection, port scans included: too early to wake the screen
         _connectionCount.value++
         log("Sender connected (${_connectionCount.value})")
-        if (firstConnection && shouldLaunchOnConnect()) launchMainActivity()
+    }
+
+    // bring the ui up once per sender session; a new mirroring always counts as a new request
+    private fun _launchForSession(always: Boolean = false) {
+        val again = _launchedForSession
+        if (again && !always) return
+        _launchedForSession = true
+        if (shouldLaunchOnConnect()) launchMainActivity(keepPip = again)
     }
 
     override fun onConnectionDestroy() {
         _connectionCount.value = (_connectionCount.value - 1).coerceAtLeast(0)
         if (_connectionCount.value == 0) {
+            _launchedForSession = false
             // clients may drop without POST /stop; must run before the poll-state reset
             _endVideoPlayback("AirPlay Video stopped (disconnect)")
             // last client gone: release audio output devices to save power
@@ -838,6 +869,7 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     override fun onDisplayPin(pin: String) {
         if (_lastPin == pin) return
         _lastPin = pin
+        _launchForSession()
         pinCallback?.invoke(pin)
         _updateMediaNotification()
     }
@@ -885,11 +917,15 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     override fun onMirrorRunning(running: Boolean) {
-        if (running) videoRenderer.startSession() else {
+        if (running) {
+            _launchForSession(always = true)
+            videoRenderer.startSession()
+        } else {
             videoRenderer.stopSession()
             _mirroringActive.value = false
         }
-        _setAudioOnly(!running)
+        // a sender that vanished ends mirroring after onConnectionDestroy: nobody is left to play audio
+        _setAudioOnly(!running && _connectionCount.value > 0)
     }
 
     private fun _setAudioOnly(audioOnly: Boolean) {
@@ -1142,16 +1178,39 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
         return builder.build()
     }
 
-    private fun launchMainActivity() {
-        Handler(Looper.getMainLooper()).post {
-            val launchIntent = Intent(this, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-            try {
-                startActivity(launchIntent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Failed to launch activity", e)
-            }
+    private fun launchMainActivity(keepPip: Boolean) {
+        _main.post {
+            // the user moved this session to picture-in-picture: a restarted mirroring stays there
+            if (keepPip && ui?.let { it.isShown && it.isInPip.value } == true) return@post
+            uiShown = ui?.isShown == true
+            _startUi()
+            _main.removeCallbacks(_launchCheck)
+            _main.postDelayed(_launchCheck, LAUNCH_CHECK_MS)
         }
+    }
+
+    private fun _startUi() {
+        val launchIntent = Intent(this, MainActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            .putExtra(EXTRA_AUTO_LAUNCH, true)
+        try {
+            ui?.leavePip()
+            startActivity(launchIntent)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to launch activity", e)
+        }
+    }
+
+    // Android can accept the launch and still not show an existing activity, e.g. when it was leaving
+    // picture-in-picture while the screen turned off. A new activity always shows, so replace it, once.
+    private val _launchCheck = Runnable {
+        val old = ui
+        val allowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(this)
+        if (uiShown || old == null || !allowed || _connectionCount.value == 0) return@Runnable
+        Log.w(TAG, "Activity did not show up, starting a new one")
+        old.finishAndRemoveTask()
+        ui = null
+        _startUi()
     }
 
     private fun _mediaAction(action: String): PendingIntent {
@@ -1177,6 +1236,8 @@ class AirPlayService : LifecycleService(), RaopCallbackHandler, LogListener {
     }
 
     companion object {
+        private const val LAUNCH_CHECK_MS = 1500L
+        const val EXTRA_AUTO_LAUNCH = "io.github.jqssun.airplay.AUTO_LAUNCH"
         private const val TAG = "AirPlayService"
         private const val CLIENT_VOL_EPS = 0.033f
         private const val CLIENT_VOL_MAX_STEPS = 32

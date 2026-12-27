@@ -7,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <pthread.h>
 #include <android/log.h>
 #include "android_raop_callbacks.h"
 #include "audio_engine.h"
@@ -15,11 +16,33 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/* attached threads must detach before they exit, or ART keeps their Thread object forever.
+   raop owns the threads, so hook their exit with a tls destructor */
+static pthread_key_t s_detach_key;
+static pthread_once_t s_detach_once = PTHREAD_ONCE_INIT;
+
+static void _detach_thread(void *jvm) {
+    JNIEnv *env = NULL;
+    /* detaching with a pending exception counts as uncaught and would end the app */
+    if ((*(JavaVM *)jvm)->GetEnv((JavaVM *)jvm, (void **)&env, JNI_VERSION_1_6) == JNI_OK &&
+        (*env)->ExceptionCheck(env)) {
+        (*env)->ExceptionDescribe(env);
+        (*env)->ExceptionClear(env);
+    }
+    (*(JavaVM *)jvm)->DetachCurrentThread((JavaVM *)jvm);
+}
+
+static void _make_detach_key(void) {
+    pthread_key_create(&s_detach_key, _detach_thread);
+}
+
 static JNIEnv *_get_env(android_callback_ctx_t *ctx) {
     JNIEnv *env = NULL;
     int status = (*ctx->jvm)->GetEnv(ctx->jvm, (void **)&env, JNI_VERSION_1_6);
     if (status == JNI_EDETACHED) {
-        (*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL);
+        if ((*ctx->jvm)->AttachCurrentThread(ctx->jvm, &env, NULL) != JNI_OK) return NULL;
+        pthread_once(&s_detach_once, _make_detach_key);
+        pthread_setspecific(s_detach_key, ctx->jvm);
     }
     /* Clear any pending exception from a previous callback on this thread,
        otherwise JNI calls like NewByteArray will fatally abort. */
